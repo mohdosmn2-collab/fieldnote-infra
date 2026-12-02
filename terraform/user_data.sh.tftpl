@@ -1,0 +1,47 @@
+#!/bin/bash
+# Bootstrap: install Docker, build the site image from the S3 bundle, run it, schedule log archiving.
+# site bundle md5: ${site_md5} | ops script md5: ${script_md5}
+set -euxo pipefail
+export DEBIAN_FRONTEND=noninteractive
+export PATH="$PATH:/snap/bin"
+
+apt-get update -y
+apt-get install -y docker.io unzip cron curl
+snap install aws-cli --classic
+
+# Rotate container logs so the host disk cannot fill up
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{ "log-driver": "json-file", "log-opts": { "max-size": "10m", "max-file": "5" } }
+JSON
+systemctl enable --now docker
+systemctl restart docker
+
+# Settings shared with the ops script
+cat > /etc/fieldnote.env <<'ENV'
+BUCKET=${bucket}
+REGION=${region}
+CONTAINER=${container}
+ENV
+
+# Fetch artifacts
+mkdir -p /opt/app /opt/ops
+aws s3 cp s3://${bucket}/app/site.zip /tmp/site.zip --region ${region}
+aws s3 cp s3://${bucket}/ops/collect_logs.sh /opt/ops/collect_logs.sh --region ${region}
+chmod 750 /opt/ops/collect_logs.sh
+unzip -o /tmp/site.zip -d /opt/app
+
+# Build and run the container
+docker build -t ${image} /opt/app
+docker rm -f ${container} 2>/dev/null || true
+docker run -d --name ${container} --restart unless-stopped -p 80:8080 ${image}
+
+# Hourly log archive to S3
+cat > /etc/cron.d/fieldnote-logs <<'CRON'
+0 * * * * root /opt/ops/collect_logs.sh >> /var/log/fieldnote-logs.cron.log 2>&1
+CRON
+chmod 644 /etc/cron.d/fieldnote-logs
+systemctl enable --now cron
+
+# Wait until the app answers
+for i in $(seq 1 30); do curl -fs http://localhost/healthz && break; sleep 2; done
